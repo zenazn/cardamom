@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>Cardamom</string>
+	<key>CFBundleDisplayName</key><string>Cardamom</string>
+	<key>CFBundleIdentifier</key><string>local.cardamom</string>
+	<key>CFBundleExecutable</key><string>Cardamom</string>
+	<key>CFBundleIconFile</key><string>Cardamom</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSPhotoLibraryUsageDescription</key><string>Cardamom adds photos from your camera cards to your Photos library, and checks which ones are already there so nothing is imported twice.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key><string>Cardamom adds photos from your camera cards to your Photos library.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>Cardamom reads photos from your camera cards.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>Cardamom copies photos to folders on your network drives.</string>
+</dict>
+</plist>
