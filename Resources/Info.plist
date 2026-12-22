@@ -18,5 +18,6 @@
 	<key>NSPhotoLibraryAddUsageDescription</key><string>Cardamom adds photos from your camera cards to your Photos library.</string>
 	<key>NSRemovableVolumesUsageDescription</key><string>Cardamom reads photos from your camera cards.</string>
 	<key>NSNetworkVolumesUsageDescription</key><string>Cardamom copies photos to folders on your network drives.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Cardamom connects to the network drives you copy photos to.</string>
 </dict>
 </plist>

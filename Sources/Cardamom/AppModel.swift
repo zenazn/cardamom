@@ -48,6 +48,9 @@ final class Card: ObservableObject, Identifiable {
     var run: ImportProgress?
     var planGeneration = 0
     var autoImportChecked = false
+    /// Drives that were connected, or that we already tried to connect, for this card.
+    /// Each gets one automatic attempt, so a drive you eject on purpose stays ejected.
+    var volumesHandled: Set<String> = []
 
     init(url: URL, name: String, capacity: Int64) {
         self.url = url
@@ -70,6 +73,10 @@ final class AppModel: ObservableObject {
     @Published var config: Config
     @Published var cards: [Card] = []
     @Published var selection: Selection?
+    /// Network drives being connected right now ("/Volumes/photos").
+    @Published var connecting: Set<String> = []
+    /// Why the last attempt to connect a drive failed.
+    @Published var connectErrors: [String: String] = [:]
     /// Testing aid: open the preview sheet as soon as a plan is ready.
     var debugShowPreview = false
 
@@ -79,6 +86,8 @@ final class AppModel: ObservableObject {
     private let work = DispatchQueue(label: "cardamom.work", qos: .userInitiated)
     private var timer: Timer?
     private var replanDebounce: [UUID: DispatchWorkItem] = [:]
+    /// Destination drives that were mounted when we last looked.
+    private var mountedVolumes: Set<String> = []
 
     init() {
         config = store.load()
@@ -110,7 +119,10 @@ final class AppModel: ObservableObject {
         let rulesChanged = config.sources[i].destinations != source.destinations
         config.sources[i] = source
         save()
-        if rulesChanged { scheduleReplan(source.id) }
+        if rulesChanged {
+            learnServers()
+            scheduleReplan(source.id)
+        }
     }
 
     func deleteSource(_ id: UUID) {
@@ -152,9 +164,80 @@ final class AppModel: ObservableObject {
             if selection == .card(gone.id) { selection = config.sources.first.map { .source($0.id) } }
         }
         cards.removeAll { !seen.contains($0.id) }
+
+        // A destination's drive came or went: check again what can be copied to it.
+        let mounted = config.volumes.filter(Volumes.isMounted)
+        let changed = mounted.symmetricDifference(mountedVolumes)
+        mountedVolumes = mounted
+        for v in mounted { connectErrors[v] = nil }
+        for card in cards {
+            if let s = source(card.sourceID), !s.volumes.isDisjoint(with: changed) { replan(card) }
+        }
+        learnServers()
     }
 
-    private func scan(_ card: Card) {
+    /// Looks at everything afresh: cards, what's on them, the Photos library, and drives
+    /// (reconnecting the ones that are missing).
+    func refresh() {
+        let known = cards.filter { !$0.importing && !$0.scanning }
+        connectErrors = [:]
+        for card in known { card.volumesHandled = [] }
+        refreshVolumes()
+        for card in known where cards.contains(where: { $0 === card }) { scan(card, isNew: false) }
+    }
+
+    // MARK: Network drives
+
+    /// Remembers the address of every destination drive that is mounted at the moment.
+    private func learnServers() {
+        let volumes = config.volumes.filter(Volumes.isMounted)
+        guard !volumes.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            var found: [String: String] = [:]
+            for v in volumes { found[v] = Volumes.serverURL(ofMounted: v)?.absoluteString }
+            DispatchQueue.main.async {
+                let merged = self.config.servers.merging(found) { $1 }
+                guard merged != self.config.servers else { return }
+                self.config.servers = merged
+                self.save()
+            }
+        }
+    }
+
+    /// Connects a network drive we've seen before. Unless `interactive`, it's done silently.
+    func connect(_ volume: String, interactive: Bool) {
+        guard !connecting.contains(volume), let url = config.servers[volume].flatMap(URL.init(string:)) else { return }
+        connecting.insert(volume)
+        connectErrors[volume] = nil
+        Volumes.connect(to: url, interactive: interactive) { result in
+            DispatchQueue.main.async {
+                self.connecting.remove(volume)
+                self.refreshVolumes() // plans again if the drive is there now
+                if !Volumes.isMounted(volume) {
+                    switch result {
+                    case .connected:
+                        self.connectErrors[volume] = "Connected, but not as “\((volume as NSString).lastPathComponent)”. Is another drive using that name?"
+                    case .failed(let why): self.connectErrors[volume] = why
+                    case .cancelled: break
+                    }
+                }
+                for card in self.cards { self.autoImportIfReady(card) }
+            }
+        }
+    }
+
+    /// Tries, once per card, to connect the drives its files are waiting for.
+    private func connectMissingVolumes(for card: Card) {
+        let volumes = Set(card.plans.compactMap { Volumes.root(of: $0.dest.folderPath) })
+        let missing = Set(card.plans.filter { !$0.todo.isEmpty || $0.dest.restoreMissing }.compactMap(\.missingVolume))
+        let new = missing.subtracting(card.volumesHandled)
+        card.volumesHandled.formUnion(volumes)
+        for v in new { connect(v, interactive: false) }
+    }
+
+    // MARK: Scanning
+
+    private func scan(_ card: Card, isNew: Bool = true) {
         let url = card.url
         card.scanning = true
         work.async {
@@ -164,7 +247,8 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 card.files = files
                 card.cameraModel = model
-                card.ledger = ledger
+                if let ledger { card.ledger = ledger }
+                card.photosIndex = nil
                 card.scanning = false
                 if let sid = ledger?.sourceID, self.source(sid) != nil {
                     card.sourceID = sid
@@ -175,9 +259,11 @@ final class AppModel: ObservableObject {
                 }
                 if card.sourceID != nil {
                     self.replan(card)
-                    if self.selection == nil || self.cards.count == 1 { self.selection = .source(card.sourceID!) }
-                } else if card.sourceID == nil {
+                    if self.selection == nil || (isNew && self.cards.count == 1) { self.selection = .source(card.sourceID!) }
+                } else if isNew {
                     self.selection = .card(card.id)
+                } else {
+                    self.objectWillChange.send() // back into the sidebar's list of new cards
                 }
             }
         }
@@ -249,12 +335,19 @@ final class AppModel: ObservableObject {
                 guard gen == card.planGeneration else { return }
                 card.plans = plans
                 card.planning = false
-                if !card.autoImportChecked {
-                    card.autoImportChecked = true
-                    if source.autoImport, card.todoCount > 0 { self.startImport(card) }
-                }
+                self.connectMissingVolumes(for: card)
+                self.autoImportIfReady(card)
             }
         }
+    }
+
+    /// Starts the automatic import of a newly inserted card, once its plan is ready and any
+    /// drive it needs has been connected (or couldn't be).
+    private func autoImportIfReady(_ card: Card) {
+        guard !card.autoImportChecked, !card.scanning, !card.planning, card.planGeneration > 0,
+              !card.plans.contains(where: { $0.missingVolume.map(connecting.contains) ?? false }) else { return }
+        card.autoImportChecked = true
+        if source(card.sourceID)?.autoImport == true, card.todoCount > 0 { startImport(card) }
     }
 
     // MARK: Importing

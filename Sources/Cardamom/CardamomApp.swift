@@ -25,6 +25,11 @@ struct CardamomApp: App {
                 Button("New Source") { model.createSource(named: "", for: nil) }
                     .keyboardShortcut("n")
             }
+            CommandGroup(before: .sidebar) {
+                Button("Refresh") { model.refresh() }
+                    .keyboardShortcut("r")
+                Divider()
+            }
         }
     }
 }
@@ -49,6 +54,11 @@ struct RootView: View {
             case nil:
                 Welcome()
             }
+        }
+        .toolbar {
+            Button { model.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                .keyboardShortcut("r", modifiers: .control) // ⌘R is in the View menu
+                .help("Check cards and destinations again, and reconnect network drives (⌘R)")
         }
     }
 }

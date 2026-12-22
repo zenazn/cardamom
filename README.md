@@ -30,6 +30,8 @@ again for Photos and removable-volume access after each rebuild.
 3. **Preview…** shows exactly what would be copied where, without copying anything.
 4. **Import**. Destinations run in parallel; each shows progress, speed and time left.
 
+**Refresh** (⌘R or ⌃R) checks cards, destinations and the Photos library again.
+
 A source can also import automatically when its card is inserted, and eject the card
 when done.
 
@@ -56,8 +58,12 @@ when done.
 - **RAW never goes to Apple Photos.** The option doesn't exist and the engine refuses.
 - **Formatted cards** lose their ledger. They are re-attached to their source by EXIF
   camera model when exactly one source matches.
-- **Unreachable destinations** (a NAS that isn't mounted) are skipped and picked up on
-  the next import.
+- **Network drives reconnect themselves.** Cardamom remembers the address of a network
+  drive once it has seen it mounted. If files are waiting for a drive that isn't mounted,
+  it is connected once when the card is inserted and again on Refresh, silently, using
+  the login saved in the keychain. **Connect** does the same but lets macOS ask for a
+  password. An address is stored in the config; a password never is.
+- **Unreachable destinations** are skipped and picked up on the next import.
 
 ## Layout
 

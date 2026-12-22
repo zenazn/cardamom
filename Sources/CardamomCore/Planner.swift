@@ -10,6 +10,8 @@ public struct DestinationPlan: Sendable {
 
     public let dest: Destination
     public var unavailable: String?
+    /// The drive to connect ("/Volumes/photos") when that's why it is unavailable.
+    public var missingVolume: String?
     /// Files on the card this destination wants.
     public var matching = 0
     /// Already delivered according to the ledger.
@@ -85,10 +87,16 @@ public final class Planner {
         if path.isEmpty { return "No folder chosen" }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            return path.hasPrefix("/Volumes/") ? "Not connected" : "Folder not found"
+            return missingVolume(path) != nil ? "Not connected" : "Folder not found"
         }
         guard FileManager.default.isWritableFile(atPath: path) else { return "Folder is read-only" }
         return nil
+    }
+
+    /// The drive a folder is on, if that drive isn't mounted.
+    static func missingVolume(_ path: String) -> String? {
+        guard let root = Volumes.root(of: path), !Volumes.isMounted(root) else { return nil }
+        return root
     }
 
     public func plan(files: [CardFile], photos: PhotosLookup?) -> [DestinationPlan] {
@@ -116,6 +124,7 @@ public final class Planner {
         case .folder:
             plan.unavailable = Planner.folderUnavailableReason(dest.folderPath)
             let available = plan.unavailable == nil
+            if !available { plan.missingVolume = Planner.missingVolume(dest.folderPath) }
             let dirs = DirCache()
             let needsDate = Template.needsDate(dest.template)
             for f in wanted {

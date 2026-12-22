@@ -300,6 +300,7 @@ struct DestinationRow: View {
 
 /// Live per-destination status: plan summary, progress, or the last run's outcome.
 struct DestinationStatus: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var card: Card
     let dest: Destination
     @State private var showFailures = false
@@ -330,9 +331,23 @@ struct DestinationStatus: View {
             Text("Checking…").font(.callout).foregroundStyle(.secondary)
         } else if let plan {
             VStack(alignment: .leading, spacing: 4) {
-                if let why = plan.unavailable {
-                    Label("\(why) — skipped for now\(plan.todo.isEmpty ? "" : " (\(plan.todo.count.formatted()) waiting)")", systemImage: "exclamationmark.circle.fill")
-                        .foregroundStyle(.orange)
+                if let volume = plan.missingVolume, model.connecting.contains(volume) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Connecting to \((volume as NSString).lastPathComponent)…").foregroundStyle(.secondary)
+                    }
+                } else if let why = plan.unavailable {
+                    HStack(spacing: 10) {
+                        Label("\(why) — skipped for now\(plan.todo.isEmpty ? "" : " (\(plan.todo.count.formatted()) waiting)")", systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(.orange)
+                        if let volume = plan.missingVolume, model.config.servers[volume] != nil {
+                            Button("Connect") { model.connect(volume, interactive: true) }
+                                .controlSize(.small)
+                        }
+                    }
+                    if let hint = connectHint(plan) {
+                        Text(hint).font(.caption).foregroundStyle(.secondary)
+                    }
                 } else if plan.matching == 0 {
                     Text("No matching files on this card").foregroundStyle(.secondary)
                 } else if plan.todo.isEmpty {
@@ -374,5 +389,13 @@ struct DestinationStatus: View {
             }
             .font(.callout)
         }
+    }
+
+    private func connectHint(_ plan: DestinationPlan) -> String? {
+        guard let volume = plan.missingVolume else { return nil }
+        if model.config.servers[volume] == nil {
+            return "If this is a network drive, connect to it once in Finder. Cardamom will reconnect it by itself from then on."
+        }
+        return model.connectErrors[volume]
     }
 }

@@ -107,11 +107,29 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var ejectWhenDone: Bool = false
 
     public init(name: String) { self.name = name }
+
+    /// Drives that folder destinations are on.
+    public var volumes: Set<String> {
+        Set(destinations.compactMap { $0.type == .folder ? Volumes.root(of: $0.folderPath) : nil })
+    }
 }
 
 public struct Config: Codable, Sendable {
     public var sources: [Source] = []
+    /// Where each network drive used by a destination is, so it can be reconnected:
+    /// "/Volumes/photos" → "smb://me@nas.local/photos". Learned whenever it's mounted.
+    public var servers: [String: String] = [:]
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sources = try c.decode([Source].self, forKey: .sources)
+        // Missing from configs saved by older versions.
+        servers = try c.decodeIfPresent([String: String].self, forKey: .servers) ?? [:]
+    }
+
+    /// Drives that folder destinations are on.
+    public var volumes: Set<String> { Set(sources.flatMap(\.volumes)) }
 }
 
 public final class ConfigStore {
