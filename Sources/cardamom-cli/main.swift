@@ -26,7 +26,8 @@ print("Camera: \(Scanner.cameraModel(card: card, files: files) ?? "unknown")")
 if args[0] == "scan" { exit(0) }
 
 guard args.count >= 3 else { fail("config path required") }
-guard let source = ConfigStore(url: URL(fileURLWithPath: args[2])).load().sources.first else { fail("no source in config") }
+let config = ConfigStore(url: URL(fileURLWithPath: args[2])).load()
+guard let source = config.sources.first else { fail("no source in config") }
 
 let ledger: Ledger?
 if args[0] == "import" {
@@ -36,7 +37,7 @@ if args[0] == "import" {
 }
 
 let t1 = Date()
-var plans = Planner(card: card, source: source, ledger: ledger).plan(files: files, photos: nil)
+var plans = Planner(card: card, source: source, ledger: ledger, confirmed: config.confirmed).plan(files: files, photos: nil)
 print("Planned in \(String(format: "%.2f", Date().timeIntervalSince(t1)))s")
 for p in plans {
     print("• \(p.dest.name): \(p.matching) matching, \(p.done) in ledger, \(p.foundPresent.count) found in place, "

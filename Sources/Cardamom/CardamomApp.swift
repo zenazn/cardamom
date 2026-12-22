@@ -74,7 +74,7 @@ struct Sidebar: View {
                         Label {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(card.name)
-                                Text("Needs setup").font(.caption).foregroundStyle(.secondary)
+                                Text(card.problem == nil ? "Needs setup" : "Can't be used here").font(.caption).foregroundStyle(.secondary)
                             }
                         } icon: {
                             Image(systemName: "sdcard.fill").foregroundStyle(.orange)
@@ -133,6 +133,7 @@ struct CardStatusLine: View {
             if card.importing { Text("Importing…") }
             else if card.planning || card.scanning { Text("Checking \(card.name)…") }
             else if card.todoCount > 0 { Text("\(card.name) · \(card.todoCount) to import") }
+            else if card.plans.contains(where: { $0.unavailable != nil && !$0.todo.isEmpty }) { Text("\(card.name) · files waiting") }
             else { Text("\(card.name) · up to date") }
         }
         .font(.caption)
@@ -174,42 +175,58 @@ struct NewCardView: View {
             Text(card.name).font(.largeTitle.bold())
             Text(summary).foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Which camera is this card from?").font(.headline)
-                HStack {
-                    TextField("Source name", text: $name)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(create)
-                    Button("Create Source", action: create)
-                        .buttonStyle(.borderedProminent)
-                }
-                if !model.config.sources.isEmpty {
-                    Divider()
-                    HStack {
-                        Picker("Or use the rules of", selection: $existing) {
-                            Text("Choose…").tag(UUID?.none)
-                            ForEach(model.config.sources) { Text($0.name).tag(UUID?.some($0.id)) }
-                        }
-                        Button("Use") { if let existing { model.attach(card, to: existing) } }
-                            .disabled(existing == nil)
-                    }
-                }
+            if let problem = card.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: 440)
+            } else if let rules = card.rules {
+                SharedRulesOffer(card: card, rules: rules)
+                DisclosureGroup("Set it up differently on this Mac") { setup.padding(.top, 8) }
+                    .frame(maxWidth: 440)
+            } else {
+                setup
             }
-            .padding(18)
-            .frame(maxWidth: 440)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
 
             if let error = card.error {
                 Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
-            Text("Cardamom writes one small folder, “.cardamom”, onto the card to remember what it has imported.\nIt never deletes or changes anything else on the card.")
-                .font(.caption)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
+            if card.problem == nil {
+                Text("Cardamom writes one small folder, “.cardamom”, onto the card to remember what it has imported, and the rules your computers share.\nIt never deletes or changes anything else on the card.")
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { if name.isEmpty { name = card.cameraModel ?? card.name } }
+    }
+
+    private var setup: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Which camera is this card from?").font(.headline)
+            HStack {
+                TextField("Source name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(create)
+                Button("Create Source", action: create)
+                    .buttonStyle(.borderedProminent)
+            }
+            if !model.config.sources.isEmpty {
+                Divider()
+                HStack {
+                    Picker("Or use the rules of", selection: $existing) {
+                        Text("Choose…").tag(UUID?.none)
+                        ForEach(model.config.sources) { Text($0.name).tag(UUID?.some($0.id)) }
+                    }
+                    Button("Use") { if let existing { model.attach(card, to: existing) } }
+                        .disabled(existing == nil)
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 440)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var summary: String {
@@ -222,4 +239,52 @@ struct NewCardView: View {
     }
 
     private func create() { model.createSource(named: name.trimmingCharacters(in: .whitespaces), for: card) }
+}
+
+/// For a card that another computer has set up: shows the rules it carries before using them.
+struct SharedRulesOffer: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var card: Card
+    let rules: SharedRules
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.headline)
+            if rules.destinations.isEmpty {
+                Text("It has no rules for every computer, so you'll add this Mac's own.").foregroundStyle(.secondary)
+            }
+            ForEach(rules.destinations) { d in
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(d.name, systemImage: d.type == .photos ? "photo.on.rectangle.angled" : "externaldrive.fill")
+                    Text(detail(d)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            HStack {
+                Text("You can add rules for this Mac only afterwards.").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Use These Rules") { model.useRules(of: card) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 440)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var title: String {
+        let names = card.otherComputers.map { "“\($0.name)”" }
+        return "This card is set up as “\(rules.name)”" + (names.isEmpty ? "" : " on \(names.formatted())")
+    }
+
+    private func detail(_ d: Destination) -> String {
+        var lines = [FileKind.allCases.filter(d.effectiveKinds.contains).map(\.label).joined(separator: ", ")]
+        switch d.type {
+        case .photos: lines.append(d.photosAlbum.isEmpty ? "Photos library" : "Photos library, album “\(d.photosAlbum)”")
+        case .folder:
+            lines.append(d.template.isEmpty ? d.folderPath : "\(d.folderPath)/\(d.template)")
+            if let v = d.volume, let server = rules.servers[v] { lines.append(server) }
+        }
+        return lines.joined(separator: "\n")
+    }
 }

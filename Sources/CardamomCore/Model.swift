@@ -45,11 +45,24 @@ public enum DestinationType: String, Codable, Sendable {
     case photos
 }
 
+/// Which computers use a rule.
+public enum Scope: String, Codable, Sendable {
+    /// Same place for all of them, like a NAS. The rule travels on the card, and a file
+    /// copied by one computer counts as copied for the others.
+    case everyComputer
+    /// A place only this Mac has, like a folder on its own disk.
+    case thisMac
+}
+
 public struct Destination: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID = UUID()
     public var name: String
     public var type: DestinationType
+    /// Never shared: turning a rule off turns it off on this Mac only.
     public var enabled: Bool = true
+    public var scope: Scope
+    /// When the rule was last edited, in milliseconds since 1970.
+    public var modified: Int64 = 0
     public var kinds: Set<FileKind>
 
     // Folder destinations
@@ -69,6 +82,39 @@ public struct Destination: Codable, Identifiable, Hashable, Sendable {
         self.name = name
         self.type = type
         self.kinds = kinds
+        self.scope = .thisMac
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        type = try c.decode(DestinationType.self, forKey: .type)
+        kinds = try c.decode(Set<FileKind>.self, forKey: .kinds)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath) ?? ""
+        template = try c.decodeIfPresent(String.self, forKey: .template) ?? "{dcim}"
+        restoreMissing = try c.decodeIfPresent(Bool.self, forKey: .restoreMissing) ?? false
+        verify = try c.decodeIfPresent(Bool.self, forKey: .verify) ?? false
+        photosAlbum = try c.decodeIfPresent(String.self, forKey: .photosAlbum) ?? ""
+        modified = try c.decodeIfPresent(Int64.self, forKey: .modified) ?? 0
+        // Missing from rules saved by older versions.
+        scope = try c.decodeIfPresent(Scope.self, forKey: .scope)
+            ?? (type == .folder && Volumes.root(of: folderPath) != nil ? .everyComputer : .thisMac)
+    }
+
+    /// The drive a folder destination is on ("/Volumes/photos"); nil on the startup disk.
+    public var volume: String? { type == .folder ? Volumes.root(of: folderPath) : nil }
+
+    /// A folder on the startup disk is a different place on every computer.
+    public var canBeShared: Bool { type == .photos || volume != nil }
+
+    /// Equal apart from what's private to this computer.
+    func isSameRule(as other: Destination) -> Bool {
+        var a = self, b = other
+        a.enabled = true; b.enabled = true
+        a.modified = 0; b.modified = 0
+        return a == b
     }
 
     /// Kinds a destination type may ever receive. RAW files never go into Apple Photos.
@@ -105,13 +151,27 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var destinations: [Destination] = []
     public var autoImport: Bool = false
     public var ejectWhenDone: Bool = false
+    /// When the name was last changed, in milliseconds since 1970.
+    public var nameModified: Int64 = 0
+    /// Shared rules that were deleted, or are no longer shared → when.
+    public var removed: [String: Int64] = [:]
 
     public init(name: String) { self.name = name }
 
-    /// Drives that folder destinations are on.
-    public var volumes: Set<String> {
-        Set(destinations.compactMap { $0.type == .folder ? Volumes.root(of: $0.folderPath) : nil })
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        cameraModels = try c.decodeIfPresent([String].self, forKey: .cameraModels) ?? []
+        destinations = try c.decodeIfPresent([Destination].self, forKey: .destinations) ?? []
+        autoImport = try c.decodeIfPresent(Bool.self, forKey: .autoImport) ?? false
+        ejectWhenDone = try c.decodeIfPresent(Bool.self, forKey: .ejectWhenDone) ?? false
+        nameModified = try c.decodeIfPresent(Int64.self, forKey: .nameModified) ?? 0
+        removed = try c.decodeIfPresent([String: Int64].self, forKey: .removed) ?? [:]
     }
+
+    /// Drives that folder destinations are on.
+    public var volumes: Set<String> { Set(destinations.compactMap(\.volume)) }
 }
 
 public struct Config: Codable, Sendable {
@@ -119,6 +179,12 @@ public struct Config: Codable, Sendable {
     /// Where each network drive used by a destination is, so it can be reconnected:
     /// "/Volumes/photos" → "smb://me@nas.local/photos". Learned whenever it's mounted.
     public var servers: [String: String] = [:]
+    /// The computer these settings belong to (`Computer.id`).
+    public var computer: String?
+    /// Cards that are set up differently here than on other computers: card ID → source.
+    public var cardSources: [String: UUID] = [:]
+    /// Shared destinations the user has confirmed are the right place on this Mac.
+    public var confirmed: Set<UUID> = []
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -126,6 +192,9 @@ public struct Config: Codable, Sendable {
         sources = try c.decode([Source].self, forKey: .sources)
         // Missing from configs saved by older versions.
         servers = try c.decodeIfPresent([String: String].self, forKey: .servers) ?? [:]
+        computer = try c.decodeIfPresent(String.self, forKey: .computer)
+        cardSources = try c.decodeIfPresent([String: UUID].self, forKey: .cardSources) ?? [:]
+        confirmed = try c.decodeIfPresent(Set<UUID>.self, forKey: .confirmed) ?? []
     }
 
     /// Drives that folder destinations are on.
@@ -143,9 +212,21 @@ public final class ConfigStore {
         }
     }
 
-    public func load() -> Config {
-        guard let data = try? Data(contentsOf: url),
-              let cfg = try? JSONDecoder().decode(Config.self, from: data) else { return Config() }
+    public func load(for computer: Computer = .current) -> Config {
+        guard let data = try? Data(contentsOf: url) else {
+            var fresh = Config()
+            fresh.computer = computer.id
+            return fresh
+        }
+        var cfg: Config
+        do { cfg = try JSONDecoder().decode(Config.self, from: data) } catch {
+            // Don't let the next save wipe out rules we merely failed to understand.
+            let aside = url.deletingLastPathComponent()
+                .appendingPathComponent("config-unreadable-\(Int(Date().timeIntervalSince1970)).json")
+            try? data.write(to: aside, options: .withoutOverwriting)
+            cfg = Config()
+        }
+        if cfg.adopt(computer) { try? save(cfg) }
         return cfg
     }
 

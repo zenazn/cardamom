@@ -78,9 +78,10 @@ public enum Engine {
         let id = dest.id
         func stop(_ note: String) { progress.update(id) { $0.state = .stopped; $0.note = note } }
 
-        // Remember files we found already sitting in the destination.
+        // Remember files we found already sitting in the destination (if it's the right one).
         do {
-            try ledger.recordAll(plan.foundPresent.map { ($0.file, DeliveryStatus.present, $0.ref) }, dest: id)
+            let found = plan.expectedHere == nil ? plan.foundPresent : []
+            try ledger.recordAll(found.map { ($0.file, DeliveryStatus.present, $0.ref) }, dest: id)
         } catch {
             return stop(error.localizedDescription)
         }
@@ -162,14 +163,18 @@ public enum Engine {
 
     /// Clears out temporary files left behind by an import that was interrupted (app quit,
     /// power loss). Only touches files named exactly like our own partials,
-    /// `.cardamom-<UUID>.partial` — never a photo.
+    /// `.cardamom-<UUID>.partial` — never a photo — and only once nothing has been written
+    /// to them for an hour: another computer may be copying into the same folder right now.
     static func removeStalePartials(in dirs: Set<String>) {
         for dir in dirs {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
             for name in names where name.hasPrefix(".cardamom-") && name.hasSuffix(".partial") {
                 let middle = name.dropFirst(".cardamom-".count).dropLast(".partial".count)
                 guard UUID(uuidString: String(middle)) != nil else { continue }
-                unlink((dir as NSString).appendingPathComponent(name))
+                let path = (dir as NSString).appendingPathComponent(name)
+                var st = stat()
+                guard lstat(path, &st) == 0, time(nil) - st.st_mtimespec.tv_sec > 3600 else { continue }
+                unlink(path)
             }
         }
     }

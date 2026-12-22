@@ -20,6 +20,15 @@ final class Card: ObservableObject, Identifiable {
 
     @Published var planning = false
     @Published var plans: [DestinationPlan] = []
+    /// What other computers still want from this card for themselves.
+    @Published var elsewhere: [Elsewhere] = []
+
+    /// The rules the card carries, for setting it up on a Mac that doesn't know it yet.
+    @Published var rules: SharedRules?
+    /// Other computers that have used this card.
+    @Published var otherComputers: [ComputerRecord] = []
+    /// Why the card's records can't be used at all (damaged, or from a newer version).
+    @Published var problem: String?
 
     @Published var importing = false
     @Published var progress: [UUID: DestProgress] = [:]
@@ -77,11 +86,17 @@ final class AppModel: ObservableObject {
     @Published var connecting: Set<String> = []
     /// Why the last attempt to connect a drive failed.
     @Published var connectErrors: [String: String] = [:]
+    /// Addresses that came with a card's rules after it was set up here. Anyone could have
+    /// put them there, so they're only used once the user clicks Connect.
+    @Published private var offeredServers: [String: String] = [:]
     /// Testing aid: open the preview sheet as soon as a plan is ready.
     var debugShowPreview = false
 
     /// CARDAMOM_CONFIG points the app at a different config file (used for testing).
     private let store = ConfigStore(url: ProcessInfo.processInfo.environment["CARDAMOM_CONFIG"].map { URL(fileURLWithPath: $0) })
+    /// CARDAMOM_CARDS=<folder>[:<folder>…] uses folders as cards and ignores real ones (used for testing).
+    private let fakeCards = ProcessInfo.processInfo.environment["CARDAMOM_CARDS"]
+        .map { $0.split(separator: ":").map { URL(fileURLWithPath: String($0), isDirectory: true) } }
     /// Serial queue for scanning and planning (keeps card I/O orderly).
     private let work = DispatchQueue(label: "cardamom.work", qos: .userInitiated)
     private var timer: Timer?
@@ -114,29 +129,36 @@ final class AppModel: ObservableObject {
     func cards(for source: UUID) -> [Card] { cards.filter { $0.sourceID == source } }
     var newCards: [Card] { cards.filter { !$0.scanning && $0.sourceID == nil } }
 
-    func updateSource(_ source: Source) {
-        guard let i = config.sources.firstIndex(where: { $0.id == source.id }) else { return }
-        let rulesChanged = config.sources[i].destinations != source.destinations
+    func updateSource(_ edited: Source) {
+        guard let i = config.sources.firstIndex(where: { $0.id == edited.id }) else { return }
+        let old = config.sources[i]
+        var source = edited
+        source.stampEdits(since: old)
         config.sources[i] = source
         save()
-        if rulesChanged {
-            learnServers()
-            scheduleReplan(source.id)
+        if old.destinations != source.destinations { learnServers() }
+        if old.destinations != source.destinations || old.name != source.name || old.cameraModels != source.cameraModels {
+            scheduleSync(source.id)
         }
     }
 
     func deleteSource(_ id: UUID) {
         config.sources.removeAll { $0.id == id }
+        config.cardSources = config.cardSources.filter { $0.value != id }
         save()
-        for c in cards where c.sourceID == id { c.sourceID = nil; c.plans = [] }
+        for c in cards where c.sourceID == id {
+            c.sourceID = nil
+            c.plans = []
+            try? c.ledger?.forgetComputer(Computer.current.id) // it no longer wants anything
+        }
         selection = config.sources.first.map { .source($0.id) }
     }
 
-    private func scheduleReplan(_ sourceID: UUID) {
+    private func scheduleSync(_ sourceID: UUID) {
         replanDebounce[sourceID]?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            for c in self.cards(for: sourceID) { self.replan(c) }
+            for c in self.cards(for: sourceID) { self.syncRules(c) }
         }
         replanDebounce[sourceID] = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
@@ -149,7 +171,14 @@ final class AppModel: ObservableObject {
                                       .volumeIsInternalKey, .volumeIsLocalKey, .volumeTotalCapacityKey]
         let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
         var seen = Set<String>()
-        for url in vols {
+        for url in fakeCards ?? [] {
+            seen.insert(url.path)
+            if cards.contains(where: { $0.id == url.path }) { continue }
+            let card = Card(url: url, name: url.lastPathComponent, capacity: 0)
+            cards.append(card)
+            scan(card)
+        }
+        for url in vols where fakeCards == nil {
             guard let v = try? url.resourceValues(forKeys: Set(keys)), v.volumeIsLocal == true,
                   v.volumeIsRemovable == true || v.volumeIsEjectable == true || v.volumeIsInternal == false,
                   Scanner.looksLikeCard(url) else { continue }
@@ -200,13 +229,20 @@ final class AppModel: ObservableObject {
                 guard merged != self.config.servers else { return }
                 self.config.servers = merged
                 self.save()
+                for card in self.cards { self.syncRules(card, thenPlan: false) } // for the other computers
             }
         }
     }
 
+    /// Where a drive can be connected from, if we know.
+    func address(of volume: String) -> URL? {
+        (config.servers[volume] ?? offeredServers[volume]).flatMap(URL.init(string:))
+    }
+
     /// Connects a network drive we've seen before. Unless `interactive`, it's done silently.
     func connect(_ volume: String, interactive: Bool) {
-        guard !connecting.contains(volume), let url = config.servers[volume].flatMap(URL.init(string:)) else { return }
+        guard !connecting.contains(volume), interactive || config.servers[volume] != nil,
+              let url = address(of: volume) else { return }
         connecting.insert(volume)
         connectErrors[volume] = nil
         Volumes.connect(to: url, interactive: interactive) { result in
@@ -243,22 +279,37 @@ final class AppModel: ObservableObject {
         work.async {
             let files = Scanner.scan(card: url)
             let model = Scanner.cameraModel(card: url, files: files)
-            let ledger = Ledger.exists(onCard: url) ? try? Ledger(card: url, create: false) : nil
-            DispatchQueue.main.async {
+            var ledger: Ledger?
+            var state: CardState?
+            var problem: String?
+            if Ledger.exists(onCard: url) {
+                do {
+                    let l = try Ledger(card: url, create: false)
+                    state = try l.state()
+                    ledger = l
+                } catch { problem = error.localizedDescription }
+            }
+            DispatchQueue.main.async { [ledger, state, problem] in
                 card.files = files
                 card.cameraModel = model
-                if let ledger { card.ledger = ledger }
+                card.ledger = ledger ?? (problem == nil ? card.ledger : nil)
+                card.problem = problem
+                card.rules = state?.rules
+                card.otherComputers = state?.computers.filter { $0.id != Computer.current.id } ?? []
                 card.photosIndex = nil
                 card.scanning = false
-                if let sid = ledger?.sourceID, self.source(sid) != nil {
+                if problem != nil {
+                    card.sourceID = nil
+                    card.plans = []
+                } else if let state, let sid = self.knownSource(for: state) {
                     card.sourceID = sid
-                } else if let model {
+                    self.syncRules(card)
+                } else if state?.rules == nil, let model {
                     // A card formatted in camera loses its ledger; recognise it by camera model.
                     let matches = self.config.sources.filter { $0.cameraModels.contains(model) }
                     if matches.count == 1 { self.attach(card, to: matches[0].id) }
                 }
                 if card.sourceID != nil {
-                    self.replan(card)
                     if self.selection == nil || (isNew && self.cards.count == 1) { self.selection = .source(card.sourceID!) }
                 } else if isNew {
                     self.selection = .card(card.id)
@@ -269,11 +320,21 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Ties a card to a source by writing the ledger onto the card.
+    /// The source this Mac uses for a card.
+    private func knownSource(for state: CardState) -> UUID? {
+        [config.cardSources[state.cardID], state.sourceID, state.rules?.source].compactMap { $0 }.first { source($0) != nil }
+    }
+
+    /// Ties a card to a source. A card that other computers also use keeps the setup they
+    /// share; then only this Mac treats it differently.
     func attach(_ card: Card, to sourceID: UUID) {
         do {
             let ledger = try card.ledger ?? Ledger(card: card.url, create: true)
-            try ledger.setMeta("source_id", sourceID.uuidString)
+            if ledger.sourceID != sourceID, card.otherComputers.isEmpty {
+                try ledger.setMeta("source_id", sourceID.uuidString)
+            }
+            config.cardSources[ledger.cardID] = ledger.sourceID == sourceID ? nil : sourceID
+            save()
             card.ledger = ledger
             card.sourceID = sourceID
             card.error = nil
@@ -282,10 +343,82 @@ final class AppModel: ObservableObject {
                 updateSource(s)
             }
             selection = .source(sourceID)
-            replan(card)
+            syncRules(card)
         } catch {
             card.error = "Couldn't write to this card (is it locked?): \(error.localizedDescription)"
         }
+    }
+
+    /// Sets up a card on this Mac with the rules it brought along from another computer.
+    func useRules(of card: Card) {
+        guard let rules = card.rules, let ledger = card.ledger else { return }
+        if source(rules.source) == nil { config.sources.append(Source(rules)) }
+        // The user has just seen and accepted these.
+        config.servers.merge(rules.servers) { mine, _ in mine }
+        config.cardSources[ledger.cardID] = nil
+        save()
+        attach(card, to: rules.source)
+        learnServers()
+    }
+
+    /// Brings this Mac's rules and the card's copy up to date with each other.
+    private func syncRules(_ card: Card, thenPlan: Bool = true) {
+        guard let ledger = card.ledger, let id = card.sourceID else { return }
+        if thenPlan, !card.importing { card.planning = true }
+        work.async {
+            let state = Result { try ledger.state() }
+            DispatchQueue.main.async {
+                guard card.ledger === ledger, card.sourceID == id, let i = self.config.sources.firstIndex(where: { $0.id == id }) else {
+                    if thenPlan { card.planning = false }
+                    return
+                }
+                switch state {
+                case .failure(let error):
+                    card.error = "Couldn't read the rules on this card: \(error.localizedDescription)"
+                case .success(var state):
+                    // An older version of Cardamom on another Mac may have claimed the card.
+                    let reclaim = state.rules?.source == id && state.sourceID != id
+                    if reclaim { state.sourceID = id }
+                    let old = self.config.sources[i]
+                    var source = old
+                    source.update(from: state)
+                    if source != old {
+                        self.config.sources[i] = source
+                        self.save()
+                        self.learnServers()
+                        if self.cards(for: id).count > 1 { self.scheduleSync(id) } // pass it on
+                    }
+                    if state.sourceID == id, let rules = state.rules {
+                        self.offeredServers.merge(rules.servers) { $1 }
+                    }
+                    let servers = self.config.servers
+                    self.work.async { [state] in
+                        do {
+                            if reclaim { try ledger.setMeta("source_id", id.uuidString) }
+                            try ledger.save(source, servers: servers, over: state)
+                        } catch {
+                            DispatchQueue.main.async { card.error = "Couldn't save your rules to this card (is it locked?): \(error.localizedDescription)" }
+                        }
+                    }
+                    if state.sourceID == id { card.rules = SharedRules(source, servers: servers) }
+                }
+                if thenPlan { self.replan(card) }
+            }
+        }
+    }
+
+    /// The user says a shared destination is the right place on this Mac after all.
+    func confirm(_ dest: UUID) {
+        config.confirmed.insert(dest)
+        save()
+        for c in cards { replan(c) }
+    }
+
+    /// Stops showing what another computer still wants from this card.
+    func forgetComputer(_ id: String, on card: Card) {
+        do { try card.ledger?.forgetComputer(id) } catch { card.error = error.localizedDescription }
+        card.otherComputers.removeAll { $0.id == id }
+        replan(card)
     }
 
     func createSource(named name: String, for card: Card?) {
@@ -317,6 +450,7 @@ final class AppModel: ObservableObject {
         let url = card.url
         let wantsPhotos = source.destinations.contains { $0.enabled && $0.type == .photos }
         let existingIndex = card.photosIndex
+        let confirmed = config.confirmed
         work.async {
             var index = existingIndex
             // Ask for Photos access up front (first time only) so the plan and the preview
@@ -324,7 +458,9 @@ final class AppModel: ObservableObject {
             if wantsPhotos, index == nil, PhotosLibrary.requestAccess() {
                 index = PhotosPresence.makeLookup(for: files)
             }
-            var plans = Planner(card: url, source: source, ledger: ledger).plan(files: files, photos: index)
+            let planner = Planner(card: url, source: source, ledger: ledger, confirmed: confirmed)
+            var plans = planner.plan(files: files, photos: index)
+            let elsewhere = planner.elsewhere(files: files)
             if PhotosLibrary.isDenied {
                 for i in plans.indices where plans[i].dest.type == .photos {
                     plans[i].unavailable = "No access to Photos (allow it in System Settings › Privacy & Security › Photos)"
@@ -334,6 +470,7 @@ final class AppModel: ObservableObject {
                 card.photosIndex = index
                 guard gen == card.planGeneration else { return }
                 card.plans = plans
+                card.elsewhere = elsewhere
                 card.planning = false
                 self.connectMissingVolumes(for: card)
                 self.autoImportIfReady(card)
@@ -364,6 +501,7 @@ final class AppModel: ObservableObject {
         card.samples = [:]
         let url = card.url
         let files = card.files
+        let confirmed = config.confirmed
         var plans = card.plans
         let needsPhotos = plans.contains { $0.dest.type == .photos && !$0.todo.isEmpty }
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Importing photos")
@@ -378,7 +516,7 @@ final class AppModel: ObservableObject {
                     if !hadAccess, let index = PhotosPresence.makeLookup(for: files) {
                         // First time we can see the library: re-plan so photos that are
                         // already in it aren't imported twice.
-                        plans = Planner(card: url, source: source, ledger: ledger).plan(files: files, photos: index)
+                        plans = Planner(card: url, source: source, ledger: ledger, confirmed: confirmed).plan(files: files, photos: index)
                         DispatchQueue.main.async { card.photosIndex = index }
                     }
                 }

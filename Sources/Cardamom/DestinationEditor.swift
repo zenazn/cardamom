@@ -49,6 +49,16 @@ struct DestinationEditor: View {
                 }
 
                 Section {
+                    Picker("Used by", selection: $dest.scope) {
+                        Text("Every computer").tag(Scope.everyComputer)
+                        Text("Only this Mac").tag(Scope.thisMac)
+                    }
+                    .disabled(!dest.canBeShared)
+                } footer: {
+                    Text(scopeHint)
+                }
+
+                Section {
                     ForEach(Destination.allowedKinds(for: dest.type), id: \.self) { kind in
                         Toggle(kindTitle(kind), isOn: Binding(
                             get: { dest.kinds.contains(kind) },
@@ -126,7 +136,21 @@ struct DestinationEditor: View {
         .confirmationDialog("Delete this destination?", isPresented: $confirmDelete) {
             Button("Delete Destination", role: .destructive) { onDone(.delete); dismiss() }
         } message: {
-            Text("Only the rule is removed. Files already copied stay where they are.")
+            Text(original.scope == .everyComputer
+                 ? "The rule is removed on every computer that uses these cards. To stop using it on this Mac only, turn it off instead. Files already copied stay where they are."
+                 : "Only the rule is removed. Files already copied stay where they are.")
+        }
+    }
+
+    private var scopeHint: String {
+        if !dest.canBeShared { return "A folder on this Mac's own disk can't be used by other computers." }
+        switch (dest.scope, dest.type) {
+        case (.everyComputer, .photos):
+            return "Choose this if your computers share one iCloud Photos library. A photo imported by one of them counts for all."
+        case (.everyComputer, .folder):
+            return "The rule travels on the card. A file copied by one computer counts for all, so this must be the same place everywhere, like a NAS."
+        case (.thisMac, _):
+            return "Other computers don't use this rule. They can see on the card whether this Mac still needs files."
         }
     }
 
@@ -163,6 +187,7 @@ struct DestinationEditor: View {
         if !dest.folderPath.isEmpty { panel.directoryURL = URL(fileURLWithPath: dest.folderPath) }
         if panel.runModal() == .OK, let url = panel.url {
             dest.folderPath = url.path
+            if !dest.canBeShared { dest.scope = .thisMac } else if isNew { dest.scope = .everyComputer }
         }
     }
 }

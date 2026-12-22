@@ -68,6 +68,8 @@ struct SourceDetail: View {
                     }
                 }
 
+                if let card = cards.first { OtherComputers(card: card) }
+
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Options").font(.title2.bold())
                     Toggle("Import automatically when a card is inserted", isOn: binding(\.autoImport))
@@ -100,7 +102,7 @@ struct SourceDetail: View {
         .confirmationDialog("Delete “\(source.name)” and its rules?", isPresented: $confirmDelete) {
             Button("Delete Source", role: .destructive) { model.deleteSource(sourceID) }
         } message: {
-            Text("Only Cardamom's rules are removed. No photos are deleted anywhere.")
+            Text("Only the rules on this Mac are removed. Other computers keep theirs, and no photos are deleted anywhere.")
         }
     }
 
@@ -190,6 +192,11 @@ struct CardBanner: View {
         return "about \(Int(secs / 3600)) h \(Int(secs.truncatingRemainder(dividingBy: 3600) / 60)) min left"
     }
 
+    private var waitingComputers: String? {
+        let names = Set(card.elsewhere.filter { $0.waiting > 0 }.map { "“\($0.computer.name)”" }).sorted()
+        return names.isEmpty ? nil : "\(names.formatted()) still need\(names.count == 1 ? "s" : "") files from it"
+    }
+
     @ViewBuilder private var status: some View {
         if card.importing {
             let all = card.progress.values
@@ -211,6 +218,9 @@ struct CardBanner: View {
             let skipped = card.plans.filter { $0.unavailable != nil && !$0.todo.isEmpty }.count
             if skipped > 0 {
                 Label("Nothing to import right now — \(skipped) destination\(skipped == 1 ? " is" : "s are") unavailable.", systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.orange).font(.callout)
+            } else if let waiting = waitingComputers {
+                Label("This Mac has everything it wants, but \(waiting). Don't erase the card yet.", systemImage: "exclamationmark.circle.fill")
                     .foregroundStyle(.orange).font(.callout)
             } else {
                 Label("Everything on this card has been imported.", systemImage: "checkmark.circle.fill")
@@ -247,6 +257,11 @@ struct DestinationRow: View {
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(.quaternary, in: Capsule())
                     }
+                    Label(dest.scope == .everyComputer ? "Every computer" : "This Mac",
+                          systemImage: dest.scope == .everyComputer ? "network" : "laptopcomputer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Text(subtitle)
                     .font(.callout)
@@ -262,6 +277,7 @@ struct DestinationRow: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
+                .help("Use this rule on this Mac")
             Menu {
                 Button("Edit…", action: onEdit)
                 if dest.type == .folder, !dest.folderPath.isEmpty {
@@ -336,11 +352,19 @@ struct DestinationStatus: View {
                         ProgressView().controlSize(.small)
                         Text("Connecting to \((volume as NSString).lastPathComponent)…").foregroundStyle(.secondary)
                     }
+                } else if let expected = plan.expectedHere {
+                    Label("Is this the right \(dest.type == .photos ? "library" : "folder")? — skipped for now", systemImage: "questionmark.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Another computer imported \(expected.formatted()) file\(expected == 1 ? "" : "s") from this card here, but \(expected == 1 ? "it isn't" : "none of them are") in this \(dest.type == .photos ? "Photos library" : "folder") on this Mac. It may be a different \(dest.type == .photos ? "library" : "drive with the same name").")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("It's the Right One") { model.confirm(dest.id) }
+                        .controlSize(.small)
                 } else if let why = plan.unavailable {
                     HStack(spacing: 10) {
                         Label("\(why) — skipped for now\(plan.todo.isEmpty ? "" : " (\(plan.todo.count.formatted()) waiting)")", systemImage: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
-                        if let volume = plan.missingVolume, model.config.servers[volume] != nil {
+                        if let volume = plan.missingVolume, model.address(of: volume) != nil {
                             Button("Connect") { model.connect(volume, interactive: true) }
                                 .controlSize(.small)
                         }
@@ -393,9 +417,62 @@ struct DestinationStatus: View {
 
     private func connectHint(_ plan: DestinationPlan) -> String? {
         guard let volume = plan.missingVolume else { return nil }
-        if model.config.servers[volume] == nil {
+        if let error = model.connectErrors[volume] { return error }
+        guard let address = model.address(of: volume) else {
             return "If this is a network drive, connect to it once in Finder. Cardamom will reconnect it by itself from then on."
         }
-        return model.connectErrors[volume]
+        // An address another computer added; ask before using it.
+        return model.config.servers[volume] == nil ? "Another computer uses \(address.absoluteString)" : nil
+    }
+}
+
+/// What other computers still want from this card for themselves.
+struct OtherComputers: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var card: Card
+
+    var body: some View {
+        if !card.elsewhere.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Other Computers").font(.title2.bold())
+                ForEach(card.elsewhere) { e in
+                    HStack(alignment: .top, spacing: 14) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(e.name) on “\(e.computer.name)”").font(.headline)
+                            Group {
+                                if e.matching == 0 {
+                                    Text("No matching files on this card").foregroundStyle(.secondary)
+                                } else if e.waiting == 0 {
+                                    Label("All \(e.matching.formatted()) files imported", systemImage: "checkmark.circle.fill")
+                                        .foregroundStyle(Color.pod)
+                                } else {
+                                    Label("\(e.waiting.formatted()) of \(e.matching.formatted()) files not imported yet", systemImage: "clock.fill")
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .font(.callout)
+                            Text("Last used there \(Date(timeIntervalSince1970: TimeInterval(e.computer.lastSeen)).formatted(.relative(presentation: .named)))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Menu {
+                            Button("Forget “\(e.computer.name)”") { model.forgetComputer(e.computer.id, on: card) }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Stop waiting for this computer. It comes back if the card is used there again.")
+                    }
+                    .padding(14)
+                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
     }
 }

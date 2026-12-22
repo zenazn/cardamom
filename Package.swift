@@ -11,5 +11,6 @@ let package = Package(
         ),
         .executableTarget(name: "Cardamom", dependencies: ["CardamomCore"]),
         .executableTarget(name: "cardamom-cli", dependencies: ["CardamomCore"]),
+        .testTarget(name: "CardamomCoreTests", dependencies: ["CardamomCore"]),
     ]
 )
